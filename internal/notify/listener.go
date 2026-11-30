@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"pubsub-horizon-golaris/internal/cache"
 	"pubsub-horizon-golaris/internal/config"
 	"pubsub-horizon-golaris/internal/utils"
@@ -19,6 +20,7 @@ import (
 	"github.com/telekom/galileo-client-go/options"
 	"github.com/telekom/pubsub-horizon-go/enum"
 	"github.com/telekom/pubsub-horizon-go/message"
+	"github.com/telekom/pubsub-horizon-go/resource"
 )
 
 type NotificationListener struct{}
@@ -123,13 +125,19 @@ func notifyConsumer(cbMessage *message.CircuitBreakerMessage, subject string, te
 	}
 
 	if subscription != nil {
-		label, ok := subscription.Metadata.Annotations["ei.telekom.de/origin.namespace"].(string)
+		label, ok := teamLabel(subscription)
+
+		if !ok {
+			log.Warn().
+				Str("subscriptionId", cbMessage.SubscriptionId).
+				Str("subscriberId", subscription.Spec.Subscription.SubscriberId).
+				Msg("Skipping notification: could not determine team of subscriber")
+		}
 
 		if ok {
 			mailConfig := config.Current.Notifications.Mail
 
-			callbackUrlParts := strings.SplitN(subscription.Spec.Subscription.Callback, "url=", 2)
-			callbackUrl := utils.IfThenElse(len(callbackUrlParts) > 1, callbackUrlParts[1], callbackUrlParts[0])
+			callbackUrl := callbackTarget(subscription.Spec.Subscription.Callback)
 
 			subject := utils.ReplaceWithMap(subject, map[string]string{
 				"$environment": cbMessage.Environment,
@@ -168,4 +176,35 @@ func notifyConsumer(cbMessage *message.CircuitBreakerMessage, subject string, te
 	}
 
 	return nil
+}
+
+// teamLabel returns the team that Galileo's TEAMS resolver uses.
+// The old controlplane sets the origin.namespace annotation. The new one does not,
+// so fall back to "<group>--<team>" from the subscriberId "<group>--<team>--<app>".
+func teamLabel(subscription *resource.SubscriptionResource) (string, bool) {
+	if label, ok := subscription.Metadata.Annotations["ei.telekom.de/origin.namespace"].(string); ok {
+		return label, true
+	}
+
+	parts := strings.SplitN(subscription.Spec.Subscription.SubscriberId, "--", 3)
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return "", false
+	}
+
+	return parts[0] + "--" + parts[1], true
+}
+
+// callbackTarget returns the subscriber's own callback URL. Proxied callbacks carry it in the
+// "url=" parameter. The new controlplane query-encodes that value, the old one does not.
+func callbackTarget(callback string) string {
+	_, target, found := strings.Cut(callback, "url=")
+	if !found {
+		return callback
+	}
+
+	if decoded, err := url.QueryUnescape(target); err == nil {
+		return decoded
+	}
+
+	return target
 }
